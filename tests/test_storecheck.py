@@ -48,7 +48,8 @@ class Num(unittest.TestCase):
 
     def test_key(self):
         self.assertEqual(sc.key("#100002"), "100002")
-        self.assertEqual(sc.key("INV-000123"), "123")
+        self.assertEqual(sc.key("INV-000123"), "inv|123")  # letters are kept now
+        self.assertNotEqual(sc.key("INV-1001-2002"), sc.key("2002"))  # Pally: these merged silently
         self.assertEqual(sc.key("١٠٠٠٠٢"), "100002")
 
 
@@ -198,6 +199,22 @@ class FormulaSafety(unittest.TestCase):
             self.assertEqual(sc.safe_cell(v), "'" + v)
         for v in ["abc", "", "-12.50", "+3", "١٢"]:
             self.assertEqual(sc.safe_cell(v), v)
+
+
+class MultiGroupRefs(unittest.TestCase):
+    def test_multi_group_refs_never_merge(self):
+        # cyber: "100-2001" and "555-2001" both keyed to "|2001". Every digit group is kept now.
+        d = tempfile.mkdtemp()
+        Path(d + "/o.csv").write_text("order_number,created,total_amount,status\n100-2001,x,10,ok\n", encoding="utf-8")
+        Path(d + "/i.csv").write_text(
+            "invoice_no,store_order_ref,invoice_date,grand_total\nINV1,555-2001,x,11\n", encoding="utf-8")
+        sc.main(["recon", "--orders", d + "/o.csv", "--invoices", d + "/i.csv",
+                 "--map", S("examples/recon_map.json"), "--out", d])
+        kinds = {f["finding"] for f in rd(d + "/findings.csv")}
+        self.assertIn("missing_invoice", kinds)
+        self.assertIn("orphan_invoice", kinds)
+        self.assertEqual(sc.key("100-2001"), "100|2001")
+        self.assertEqual(sc.key("#100002"), sc.key("100002"))
 
 
 class Caps(unittest.TestCase):
@@ -402,10 +419,64 @@ class V014(unittest.TestCase):
         self.assertEqual([x["finding"] for x in f], ["amount_mismatch"])
 
     def test_l5_float_ized_refs(self):
-        for ref in ("1001.0", "1001", "INV1001.0", "1,001", "\u0661\u0660\u0660\u0661\u066b\u0660"):
+        for ref in ("1001.0", "1001", "1,001", "\u0661\u0660\u0660\u0661\u066b\u0660"):
             self.assertEqual(sc.key(ref), "1001", ref)
+        self.assertEqual(sc.key("INV1001.0"), "inv|1001")  # letters are kept now
         self.assertEqual(sc.key("0"), "0")
         self.assertEqual(self.go("1001,x,10,ok\n", "A,1001.0,x,10\n"), [])
+
+    def test_prefixed_refs_never_merge_across_files(self):
+        # Pally: "INV-1001-2002" and "2002" shared one key. Now the invoice is an orphan, not a false match.
+        f = self.go("2002,x,10,ok\n", "A,INV-1001-2002,x,10\n")
+        self.assertEqual({x["finding"] for x in f}, {"orphan_invoice", "missing_invoice"})
+
+    def test_same_key_different_spelling_flagged_ambiguous(self):
+        f = self.go("1001,x,10,ok\n", "A,#1001,x,10\nB,1001,x,10\n")
+        self.assertIn("ambiguous_ref", {x["finding"] for x in f})
+
+    def test_output_never_overwrites_input(self):
+        d = tempfile.mkdtemp()
+        Path(d + "/o.csv").write_text("order_number,created,total_amount,status\n1,x,10,ok\n", encoding="utf-8")
+        Path(d + "/i.csv").write_text("invoice_no,store_order_ref,invoice_date,grand_total\nA,1,x,10\n", encoding="utf-8")
+        os.link(d + "/o.csv", d + "/findings.csv")
+        rc = sc.main(["recon", "--orders", d + "/o.csv", "--invoices", d + "/i.csv", "--map", S("examples/recon_map.json"), "--out", d])
+        self.assertEqual(rc, 2)
+        self.assertEqual(Path(d + "/o.csv").read_text(encoding="utf-8"), "order_number,created,total_amount,status\n1,x,10,ok\n")
+
+    def test_formula_like_header_guarded(self):
+        d = tempfile.mkdtemp()
+        Path(d + "/o.csv").write_text('=CMD,x,10,ok\n', encoding="utf-8")
+        Path(d + "/i.csv").write_text("invoice_no,store_order_ref,invoice_date,grand_total\nA,1,x,10\n", encoding="utf-8")
+        # header of orders is replaced below; instead check findings.csv header via a crafted input is awkward,
+        # so verify write_csv directly
+        import io as _io
+        sc.write_csv(d + "/t.csv", ["=HYPERLINK", "b"], [])
+        with open(d + "/t.csv", encoding="utf-8-sig") as fh:
+            first = next(csv.reader(fh))
+        self.assertTrue(first[0].startswith("'=HYPERLINK"), first)
+
+    def test_first_sheet_is_tab_order_not_filename_order(self):
+        d = tempfile.mkdtemp()
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        rel = 'xmlns="http://schemas.openxmlformats.org/package/2006/relationships"'
+        rid = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+        p = d + "/o.xlsx"
+        hdr = "".join(f'<c r="{c}1" t="inlineStr"><is><t>{v}</t></is></c>'
+                      for c, v in zip("ABCD", ["order_number", "created", "total_amount", "status"]))
+        row = "".join(f'<c r="{c}2" t="inlineStr"><is><t>{v}</t></is></c>'
+                      for c, v in zip("ABCD", ["1", "x", "10", "ok"]))
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("xl/workbook.xml", f'<workbook {ns} {rid}><sheets>'
+                       '<sheet name="First" sheetId="1" r:id="rId1"/></sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels", f'<Relationships {rel}>'
+                       '<Relationship Id="rId1" Target="worksheets/sheet2.xml"/></Relationships>')
+            z.writestr("xl/worksheets/sheet1.xml", f"<worksheet {ns}><sheetData></sheetData></worksheet>")
+            z.writestr("xl/worksheets/sheet2.xml",
+                       f"<worksheet {ns}><sheetData><row r='1'>{hdr}</row><row r='2'>{row}</row></sheetData></worksheet>")
+        Path(d + "/i.csv").write_text("invoice_no,store_order_ref,invoice_date,grand_total\nA,1,x,10\n", encoding="utf-8")
+        rc = sc.main(["recon", "--orders", p, "--invoices", d + "/i.csv", "--map", S("examples/recon_map.json"), "--out", d])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rd(d + "/findings.csv"), [])
 
     def test_l6_empty_refs_do_not_collide(self):
         f = self.go(",x,10,ok\n,x,20,ok\n1,x,5,ok\n", "A,,x,10\nB,,x,20\nC,1,x,5\n")
