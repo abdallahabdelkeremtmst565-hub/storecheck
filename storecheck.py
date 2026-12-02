@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""storecheck: list differences between store exports. Standard library only.
+
+  storecheck.py recon   --orders O --invoices I --map MAP.json --out DIR
+  storecheck.py catalog --supplier S --template T --map MAP.json --out DIR
+
+It lists rows to look at. It does not decide what is right and it changes nothing
+in any store or accounting system. Inputs: .csv or .xlsx (first sheet).
+"""
+import argparse, contextlib, csv, io, json, os, re, sys, zipfile
+import xml.etree.ElementTree as ET
+from decimal import Decimal, InvalidOperation
+
+__version__ = "0.1.7"
+ROW = "\x00row"  # row-number key: a header cannot contain NUL, so no user column can collide
+AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+
+
+class UserError(Exception):
+    pass
+
+
+def clip(v, n=200):
+    """Shorten an untrusted value for messages and finding details; flatten control characters."""
+    v = re.sub(r"[\x00-\x1f\x7f]+", " ", str(v))
+    return v if len(v) <= n else v[:n] + f"... ({len(v) - n} more characters)"
+
+
+# ---------- reading ----------
+# Limits. Tests and users can change them on the module (storecheck.MAX_ROWS = ...).
+MAX_FILE_MB = 50        # size of the file on disk
+MAX_PART_MB = 100       # decompressed size of any one part inside an .xlsx
+MAX_ROWS = 200000       # data rows per file
+MAX_CELLS = 5000000     # rows x columns
+MAX_COLS = 1000
+MAX_SHARED_STRINGS = 1000000
+
+
+def _limit(n_mb):
+    return int(n_mb * 1024 * 1024)
+
+
+class _Capped:
+    """File-like wrapper that refuses to hand out more than `cap` bytes."""
+
+    def __init__(self, f, cap, label):
+        self.f, self.left, self.label, self.tail = f, cap, label, b""
+
+    def read(self, n=-1):
+        data = self.f.read(65536 if n is None or n < 0 else min(n, 65536))
+        window = self.tail + data
+        if b"<!DOCTYPE" in window or b"<!ENTITY" in window:
+            raise UserError(f"{self.label}: contains a DOCTYPE/entity declaration, refusing to read it")
+        self.tail = window[-16:]
+        self.left -= len(data)
+        if self.left < 0:
+            raise UserError(f"{self.label}: more than {MAX_PART_MB} MB after unzipping, refusing to read it")
+        return data
+
+    def close(self):
+        self.f.close()
+
+
+def _col(ref):
+    m = re.match(r"[A-Z]+", ref or "")
+    if not m or len(m.group(0)) > 3:
+        raise ValueError("bad cell reference")
+    n = 0
+    for ch in m.group(0):
+        n = n * 26 + ord(ch) - 64
+    return n - 1
+
+
+def _xml_stream(z, name, path):
+    info = z.getinfo(name)
+    if info.file_size > _limit(MAX_PART_MB):
+        raise UserError(f"{path}: part {name} is {info.file_size // 1048576} MB after unzipping (limit {MAX_PART_MB} MB)")
+    with z.open(name) as head:  # quick refusal; the stream wrapper checks every byte as well
+        if b"<!DOCTYPE" in head.read(65536):
+            raise UserError(f"{path}: part {name} contains a DOCTYPE declaration, refusing to read it")
+    return _Capped(z.open(name), _limit(MAX_PART_MB), f"{path}:{name}")
+
+
+def iter_xlsx(path):
+    """Yield rows (lists of str) from the first sheet, with size caps and clean errors."""
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        raise UserError(f"{path}: not a valid .xlsx file")
+    try:
+        with z:
+            names = z.namelist()
+            ss = []
+            if "xl/sharedStrings.xml" in names:
+                cur = None
+                with contextlib.closing(_xml_stream(z, "xl/sharedStrings.xml", path)) as src:
+                    for ev, el in ET.iterparse(src, events=("start", "end")):
+                        if ev == "start" and el.tag == "{%s}si" % NS["m"]:
+                            cur = []
+                        elif ev == "end" and el.tag == "{%s}t" % NS["m"] and cur is not None:
+                            cur.append(el.text or "")
+                        elif ev == "end" and el.tag == "{%s}si" % NS["m"]:
+                            ss.append("".join(cur or []))
+                            cur = None
+                            el.clear()
+                            if len(ss) > MAX_SHARED_STRINGS:
+                                raise UserError(f"{path}: more than {MAX_SHARED_STRINGS} shared strings")
+            sheets = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+            if not sheets:
+                raise UserError(f"{path}: no worksheet found")
+            with contextlib.closing(_xml_stream(z, sheets[0], path)) as src:
+                for ev, r in ET.iterparse(src, events=("end",)):
+                    if r.tag != "{%s}row" % NS["m"]:
+                        continue
+                    row, pos = [], 0
+                    for c in r.findall("m:c", NS):
+                        i = _col(c.get("r")) if c.get("r") else pos
+                        if i >= MAX_COLS:
+                            raise UserError(f"{path}: more than {MAX_COLS} columns")
+                        row.extend([""] * (i - len(row)))
+                        t, v = c.get("t"), c.find("m:v", NS)
+                        if t == "inlineStr":
+                            val = "".join(x.text or "" for x in c.iter("{%s}t" % NS["m"]))
+                        elif v is None:
+                            val = ""
+                        elif t == "s":
+                            idx = int(v.text)
+                            if idx < 0 or idx >= len(ss):
+                                raise ValueError("shared string index out of range")
+                            val = ss[idx]
+                        else:
+                            val = v.text or ""
+                        if i < len(row):
+                            row[i] = val
+                        else:
+                            row.append(val)
+                        pos = i + 1
+                    r.clear()
+                    yield row
+    except UserError:
+        raise
+    except (ET.ParseError, ValueError, KeyError, IndexError, TypeError, AttributeError,
+            zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as e:
+        raise UserError(f"{clip(path)}: damaged or unsupported .xlsx ({type(e).__name__}: {clip(e)})")
+
+
+def _sniff_encoding(path):
+    with open(path, "rb") as f:
+        head = f.read(65536)
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return ["utf-16"]
+    if b"\x00" in head:
+        raise UserError(f"{path}: looks like a binary or UTF-16 file without a BOM. Save it as CSV UTF-8 and try again")
+    import codecs
+    dec = codecs.getincrementaldecoder("utf-8-sig")()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                dec.decode(chunk)
+            dec.decode(b"", final=True)
+        return ["utf-8-sig"]
+    except UnicodeDecodeError:
+        return ["cp1256"]
+
+
+def iter_csv(path):
+    encs = _sniff_encoding(path)
+    for k, enc in enumerate(encs):
+        try:
+            with open(path, "r", encoding=enc, errors="strict", newline="") as f:
+                sample = f.read(4096)
+                f.seek(0)
+                try:
+                    dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+                except csv.Error:
+                    dialect = csv.excel
+                for row in csv.reader(f, dialect):
+                    yield row
+                return
+        except UnicodeDecodeError:
+            if k == len(encs) - 1:
+                raise UserError(f"{path}: cannot decode the file text")
+            continue
+        except csv.Error as e:
+            raise UserError(f"{clip(path)}: CSV problem ({clip(e)})")
+
+
+def iter_rows(path):
+    if not os.path.exists(path):
+        raise UserError(f"file not found: {path}")
+    if os.path.getsize(path) > _limit(MAX_FILE_MB):
+        raise UserError(f"{path}: file is larger than {MAX_FILE_MB} MB, split it first")
+    return iter_xlsx(path) if path.lower().endswith(".xlsx") else iter_csv(path)
+
+
+def read_table(path):
+    """Return (header, list of dict rows). Row numbers count the rows that have data, header = row 1. Empty rows are skipped, so a number can be lower than the Excel row."""
+    header, out, cells, seen = None, [], 0, 0
+    # A cp1256 retry restarts the generator, so collect afresh each time it is created.
+    for r in iter_rows(path):
+        if not any(c.strip() for c in r):
+            continue
+        if header is None:
+            header = [h.strip() for h in r]
+            if len(header) > MAX_COLS:
+                raise UserError(f"{path}: more than {MAX_COLS} columns")
+            if header.count("") > 1:
+                raise UserError(f"{clip(path)}: more than one column has no name in the header; name them so no data is lost")
+            names = [h for h in header if h]
+            dup = sorted({h for h in names if names.count(h) > 1})
+            if dup:
+                raise UserError(f"{clip(path)}: the column name \"{clip(dup[0], 80)}\" appears more than once; rename one so no data is lost")
+            seen = 1
+            continue
+        seen += 1
+        if len(out) >= MAX_ROWS:
+            raise UserError(f"{path}: more than {MAX_ROWS} rows, split the file")
+        cells += len(header)
+        if cells > MAX_CELLS:
+            raise UserError(f"{path}: more than {MAX_CELLS} cells, split the file")
+        r = list(r) + [""] * (len(header) - len(r))
+        d = dict(zip(header, (c.strip() for c in r)))
+        d["\x00row"] = seen
+        out.append(d)
+    if header is None:
+        raise UserError(f"{path}: file is empty")
+    return header, out
+
+
+def read_header(path):
+    for r in iter_rows(path):
+        if any(c.strip() for c in r):
+            return [h.strip() for h in r]
+    raise UserError(f"{path}: file is empty")
+
+
+def load_map(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            m = json.load(f)
+    except (OSError, ValueError) as e:
+        raise UserError(f"cannot read map file {clip(path)}: {clip(e)}")
+    if not isinstance(m, dict):
+        raise UserError(f"map file {path}: top level must be a JSON object")
+    return m
+
+
+def map_get(m, path, *keys, kind=dict):
+    """Fetch m[k1][k2]... with a clear error. Checks the final type."""
+    cur = m
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            raise UserError(f'map file {path}: missing key "{"/".join(keys)}"')
+        cur = cur[k]
+    if not isinstance(cur, kind):
+        raise UserError(f'map file {path}: "{"/".join(keys)}" must be a {kind.__name__}')
+    return cur
+
+
+def need(header, name, what, path):
+    if name not in header:
+        raise UserError(f'{clip(path)}: column "{clip(name, 80)}" ({what}) not found. Columns present: {clip(", ".join(header), 400)}')
+
+
+# ---------- value helpers ----------
+def num(s):
+    """Parse a money-like string. Returns Decimal or None.
+    "(500)" is negative; the Unicode minus (U+2212) and dashes are read as "-"."""
+    if s is None:
+        return None
+    s = str(s).translate(AR).strip()
+    s = s.replace("\u2212", "-").replace("\u2012", "-").replace("\u2013", "-").replace("\u2014", "-")
+    neg = bool(re.match(r"^[^\d()]*\(.*\)[^\d()]*$", s))
+    s = re.sub(r"[^\d.,\-]", "", s)
+    if not s or s in "-.,":
+        return None
+    if "," in s and "." in s:
+        s = s.replace(",", "") if s.rfind(".") > s.rfind(",") else s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".") if re.search(r",\d{1,2}$", s) else s.replace(",", "")
+    try:
+        v = Decimal(s)
+    except InvalidOperation:
+        return None
+    if not v.is_finite():
+        return None
+    return -abs(v) if neg else v
+
+
+def key(s):
+    """Normalise an order reference: Arabic digits to ASCII, drop prefix text and leading zeros.
+    A reference that is just one number ("1001", "1001.0", "1,001") is used whole."""
+    s = str(s).translate(AR).strip()
+    if re.fullmatch(r"\d[\d,]*(\.0+)?", s):
+        return s.split(".")[0].replace(",", "").lstrip("0") or "0"
+    s = re.sub(r"\.0+$", "", s)  # float-ized reference such as "INV-1001.0"
+    m = re.findall(r"\d+", s)
+    return m[-1].lstrip("0") or "0" if m else s.lower()
+
+
+SAFE_CELLS = True  # --raw turns this off
+_NUMLIKE = re.compile(r"^[-+]?[\d.,]+$")
+
+
+def safe_cell(v):
+    """Stop spreadsheets from running a cell as a formula: prefix an apostrophe when
+    it starts with = + - @ (or tab / CR) and is not a plain number."""
+    if isinstance(v, str) and v and v[0] in "=+-@\t\r" and not _NUMLIKE.match(v.translate(AR)):
+        return "'" + v
+    return v
+
+
+def write_csv(path, header, rows):
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=header, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: (safe_cell(v) if SAFE_CELLS else v) for k, v in r.items()})
+
+
+# ---------- recon ----------
+def recon(a):
+    m = load_map(a.map)
+    oc, ic = map_get(m, a.map, "orders"), map_get(m, a.map, "invoices")
+    for f in ("id", "total"):
+        map_get(m, a.map, "orders", f, kind=str)
+    for f in ("order_ref", "number", "total"):
+        map_get(m, a.map, "invoices", f, kind=str)
+    try:
+        tol = Decimal(str(m.get("tolerance", "0.01")))
+        if not tol.is_finite() or tol < 0:
+            raise InvalidOperation
+    except InvalidOperation:
+        raise UserError(f'map file {a.map}: "tolerance" must be a number like 0.01')
+    cancelled = {str(x).strip().lower() for x in map_get(m, a.map, "cancelled_statuses", kind=list)} if "cancelled_statuses" in m else set()
+    oh, orders = read_table(a.orders)
+    ih, invs = read_table(a.invoices)
+    for f, what in (("id", "order id"), ("total", "order total")):
+        need(oh, oc[f], what, a.orders)
+    for f, what in (("order_ref", "reference to the store order"), ("number", "invoice number"), ("total", "invoice total")):
+        need(ih, ic[f], what, a.invoices)
+    has_status = isinstance(oc.get("status"), str) and oc.get("status") in oh
+
+    by_order, bad = {}, []
+    for o in orders:
+        if not o[oc["id"]].strip():
+            bad.append(("missing_reference", o, None, "order has no id, it cannot be matched"))
+            continue
+        k = key(o[oc["id"]])
+        if k in by_order:
+            bad.append(("duplicate_order_id", o, None, f"order id {clip(o[oc['id']])} also on row {by_order[k][ROW]}"))
+        by_order[k] = o
+    by_inv = {}
+    for i in invs:
+        if not i[ic["order_ref"]].strip():
+            bad.append(("missing_reference", None, i, "invoice has no order reference, it cannot be matched"))
+            continue
+        by_inv.setdefault(key(i[ic["order_ref"]]), []).append(i)
+
+    F = []  # findings
+
+    def add(kind, o, i, detail):
+        F.append({
+            "finding": kind,
+            "order_id": clip(o[oc["id"]], 80) if o else "",
+            "order_row": o["\x00row"] if o else "",
+            "order_total": clip(o[oc["total"]], 80) if o else "",
+            "order_status": clip(o.get(oc.get("status", ""), ""), 80) if o else "",
+            "invoice_number": clip(i[ic["number"]], 80) if i else "",
+            "invoice_row": i["\x00row"] if i else "",
+            "invoice_total": clip(i[ic["total"]], 80) if i else "",
+            "detail": clip(detail, 400),
+        })
+
+    for kind, o, i, d in bad:
+        add(kind, o, i, d)
+    for k, o in by_order.items():
+        st = o.get(oc["status"], "").strip().lower() if has_status else ""
+        is_cancel = st in cancelled
+        got = by_inv.get(k, [])
+        ot = num(o[oc["total"]])
+        if ot is None:
+            add("unreadable_total", o, None, f'order total "{clip(o[oc["total"]])}" is not a number')
+        if not got:
+            if not is_cancel:
+                add("missing_invoice", o, None, "no invoice refers to this order")
+            continue
+        if is_cancel:
+            add("cancelled_but_invoiced", o, got[0], f'order status "{clip(o[oc["status"]])}" but an invoice exists')
+        if len(got) > 1:
+            add("duplicate_invoice", o, got[0], f"{len(got)} invoices for one order: " + clip(", ".join(g[ic["number"]] for g in got), 300))
+        for g in got:
+            it = num(g[ic["total"]])
+            if it is None:
+                add("unreadable_total", o, g, f'invoice total "{clip(g[ic["total"]])}" is not a number')
+            elif ot is not None and abs(it - ot) > tol and not is_cancel:
+                add("amount_mismatch", o, g, f"order {ot} vs invoice {it}, difference {it - ot}")
+    for k, lst in by_inv.items():
+        if k not in by_order:
+            for g in lst:
+                add("orphan_invoice", None, g, f'invoice refers to order "{clip(g[ic["order_ref"]])}" which is not in the orders file')
+
+    os.makedirs(a.out, exist_ok=True)
+    H = ["finding", "order_id", "order_row", "order_total", "order_status", "invoice_number", "invoice_row", "invoice_total", "detail"]
+    write_csv(os.path.join(a.out, "findings.csv"), H, F)
+    counts = {}
+    for f in F:
+        counts[f["finding"]] = counts.get(f["finding"], 0) + 1
+    lines = ["# Reconciliation check", "",
+             f"Orders read: {len(orders)}. Invoices read: {len(invs)}. Findings: {len(F)}.", ""]
+    if not has_status:
+        lines += ["Note: no order status column mapped, so cancelled orders were not told apart.", ""]
+    for k in sorted(counts):
+        lines.append(f"- {k}: {counts[k]}")
+    lines += ["", "Row numbers count rows that have data (header is row 1); empty rows are skipped, so a number can be lower than the Excel row. This lists differences only.",
+              "It does not say which side is right. Check each row in the store and the books.", ""]
+    with open(os.path.join(a.out, "summary.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print("\n".join(lines))
+    return F
+
+
+# ---------- catalog ----------
+def catalog(a):
+    m = load_map(a.map)
+    sup_cols = map_get(m, a.map, "columns")  # template column -> supplier column
+    cat_map = {str(k).strip().lower(): v for k, v in (map_get(m, a.map, "categories") if "categories" in m else {}).items()}
+    required = map_get(m, a.map, "required", kind=list) if "required" in m else []
+    price_cols = map_get(m, a.map, "price_columns", kind=list) if "price_columns" in m else []
+    for k in ("image_columns",):
+        if k in m:
+            map_get(m, a.map, k, kind=list)
+    if "fixed" in m:
+        map_get(m, a.map, "fixed")
+    sku_col = m.get("sku_column")
+    if not os.path.exists(a.template):
+        raise UserError(f"file not found: {a.template}")
+    th = read_header(a.template)
+    sh, rows = read_table(a.supplier)
+    for tcol, scol in sup_cols.items():
+        if tcol not in th:
+            raise UserError(f'template has no column "{clip(tcol, 80)}". Template columns: {clip(", ".join(th), 400)}')
+        need(sh, scol, f'supplier column for "{tcol}"', a.supplier)
+    out, review, seen = [], [], {}
+    for r in rows:
+        o = {c: "" for c in th}
+        issues = []
+        for tcol, scol in sup_cols.items():
+            v = re.sub(r"\s+", " ", r[scol]).strip()
+            if tcol in price_cols and v:
+                n = num(v)
+                if n is None:
+                    issues.append(f'{clip(tcol, 80)}: "{clip(v)}" is not a number')
+                    v = ""
+                else:
+                    if n < 0:
+                        issues.append(f'{clip(tcol, 80)}: "{clip(v)}" is negative')
+                    v = f"{n:.2f}"
+            if tcol == sku_col:
+                v = v.upper().replace(" ", "")
+            if tcol == m.get("category_column") and v:
+                v = cat_map.get(v.lower(), v)
+            if tcol in m.get("image_columns", []) and v and not re.match(r"^https?://", v, re.I):
+                issues.append(f'{clip(tcol, 80)}: "{clip(v)}" is not a web link')
+            o[tcol] = v
+        for c in required:
+            if not o.get(c):
+                issues.append(f"{clip(c, 80)}: missing")
+        if sku_col and o.get(sku_col):
+            if o[sku_col] in seen:
+                issues.append(f"{clip(sku_col, 80)}: {clip(o[sku_col])} already on row {seen[o[sku_col]]}")
+            else:
+                seen[o[sku_col]] = r["\x00row"]
+        for fixed_col, fixed_val in m.get("fixed", {}).items():
+            if fixed_col in o and not o[fixed_col]:
+                o[fixed_col] = fixed_val
+        o["\x00row"] = r["\x00row"]
+        (review if issues else out).append(o)
+        if issues:
+            review[-1]["\x00issues"] = "; ".join(issues)  # internal key: a template column may be named "issues"
+    os.makedirs(a.out, exist_ok=True)
+    write_csv(os.path.join(a.out, "import_ready.csv"), th, out)
+    # positional, so a template column can never collide with the row-number or issues columns
+    with open(os.path.join(a.out, "needs_review.csv"), "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["_row"] + th + ["issues"])
+        for o in review:
+            w.writerow([safe_cell(v) if SAFE_CELLS else v for v in [o[ROW]] + [o.get(c, "") for c in th] + [o.get("\x00issues", "")]])
+    msg = (f"Supplier rows: {len(rows)}. Ready: {len(out)}. Need your decision: {len(review)}.\n"
+           "Check import_ready.csv against the template you downloaded from the store before uploading. Nothing was uploaded.")
+    with open(os.path.join(a.out, "summary.md"), "w", encoding="utf-8") as f:
+        f.write("# Catalog check\n\n" + msg + "\n")
+    print(msg)
+    return out, review
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="storecheck", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version=__version__)
+    sp = p.add_subparsers(dest="cmd", required=True)
+    r = sp.add_parser("recon")
+    r.add_argument("--orders", required=True); r.add_argument("--invoices", required=True)
+    r.add_argument("--map", required=True); r.add_argument("--out", required=True)
+    r.add_argument("--raw", action="store_true", help="do not prefix formula-like cells (default prefixes them with an apostrophe)")
+    c = sp.add_parser("catalog")
+    c.add_argument("--supplier", required=True); c.add_argument("--template", required=True)
+    c.add_argument("--map", required=True); c.add_argument("--out", required=True)
+    c.add_argument("--raw", action="store_true", help="do not prefix formula-like cells (default prefixes them with an apostrophe)")
+    a = p.parse_args(argv)
+    global SAFE_CELLS
+    SAFE_CELLS = not a.raw
+    try:
+        (recon if a.cmd == "recon" else catalog)(a)
+    except (KeyError, TypeError, AttributeError, ValueError) as e:
+        print(f"error: unexpected problem with the input or map file ({type(e).__name__}: {e})", file=sys.stderr)
+        return 2
+    except UserError as e:
+        print("error:", e, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
