@@ -11,10 +11,11 @@ import argparse, contextlib, csv, io, json, os, re, sys, zipfile
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 
-__version__ = "0.1.7"
+__version__ = "0.1.9"
 ROW = "\x00row"  # row-number key: a header cannot contain NUL, so no user column can collide
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
-NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+      "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
 
 
 class UserError(Exception):
@@ -82,6 +83,30 @@ def _xml_stream(z, name, path):
     return _Capped(z.open(name), _limit(MAX_PART_MB), f"{path}:{name}")
 
 
+def _first_sheet(z, names, path):
+    """The workbook's first tab (workbook.xml order via its relationships), not the first filename.
+    Falls back to filename order only when the workbook metadata is unreadable."""
+    sheets = [n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n)]
+    if not sheets:
+        raise UserError(f"{path}: no worksheet found")
+    try:
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        first = wb.find("m:sheets/m:sheet", NS)
+        rid = first.get("{%s}id" % NS["r"]) if first is not None else None
+        if rid:
+            rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            for rel in rels:
+                if rel.get("Id") == rid:
+                    t = (rel.get("Target") or "").lstrip("/")
+                    if not t.startswith("xl/"):
+                        t = "xl/" + t
+                    if t in names:
+                        return t
+    except (ET.ParseError, OSError, KeyError):
+        pass
+    return sorted(sheets)[0]
+
+
 def iter_xlsx(path):
     """Yield rows (lists of str) from the first sheet, with size caps and clean errors."""
     try:
@@ -106,10 +131,7 @@ def iter_xlsx(path):
                             el.clear()
                             if len(ss) > MAX_SHARED_STRINGS:
                                 raise UserError(f"{path}: more than {MAX_SHARED_STRINGS} shared strings")
-            sheets = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
-            if not sheets:
-                raise UserError(f"{path}: no worksheet found")
-            with contextlib.closing(_xml_stream(z, sheets[0], path)) as src:
+            with contextlib.closing(_xml_stream(z, _first_sheet(z, names, path), path)) as src:
                 for ev, r in ET.iterparse(src, events=("end",)):
                     if r.tag != "{%s}row" % NS["m"]:
                         continue
@@ -289,14 +311,20 @@ def num(s):
 
 
 def key(s):
-    """Normalise an order reference: Arabic digits to ASCII, drop prefix text and leading zeros.
+    """Normalise an order reference: Arabic digits to ASCII, keep the letters so different references never merge.
     A reference that is just one number ("1001", "1001.0", "1,001") is used whole."""
     s = str(s).translate(AR).strip()
     if re.fullmatch(r"\d[\d,]*(\.0+)?", s):
         return s.split(".")[0].replace(",", "").lstrip("0") or "0"
     s = re.sub(r"\.0+$", "", s)  # float-ized reference such as "INV-1001.0"
+    letters = re.sub(r"[\d\s\-_/#.]", "", s).casefold()
     m = re.findall(r"\d+", s)
-    return m[-1].lstrip("0") or "0" if m else s.lower()
+    if not m:
+        return s.casefold()
+    # letters distinguish AB12 from ZX12; every digit group is kept, so 100-2001 never meets 555-2001;
+    # a punctuation-only prefix ("#1001") means nothing
+    digits = "|".join(g.lstrip("0") or "0" for g in m)
+    return letters + "|" + digits if letters else digits
 
 
 SAFE_CELLS = True  # --raw turns this off
@@ -311,15 +339,37 @@ def safe_cell(v):
     return v
 
 
+def _open_out(path, encoding="utf-8-sig"):
+    """Open an output file without following a symlink swapped in after the guard (no-op where unsupported)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    return os.fdopen(os.open(path, flags, 0o666), "w", newline="", encoding=encoding)
+
+
 def write_csv(path, header, rows):
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+    with _open_out(path) as f:
         w = csv.DictWriter(f, fieldnames=header, extrasaction="ignore")
-        w.writeheader()
+        w.writerow({h: (safe_cell(h) if SAFE_CELLS else h) for h in header})  # header cells can be formula-like too
         for r in rows:
             w.writerow({k: (safe_cell(v) if SAFE_CELLS else v) for k, v in r.items()})
 
 
 # ---------- recon ----------
+def refuse_overwrite(out_path, input_paths):
+    """Refuse to write out_path when it is an input file, a hard link to one, or any symlink."""
+    for inp in input_paths:
+        if os.path.normcase(os.path.realpath(out_path)) == os.path.normcase(os.path.realpath(inp)):
+            raise UserError(f"the output file {clip(out_path)} is your input file {clip(inp)}; choose a different --out folder so nothing is overwritten")
+        try:
+            if os.path.samefile(out_path, inp):
+                raise UserError(f"the output file {clip(out_path)} is your input file {clip(inp)} (hard link); choose a different --out folder")
+        except OSError:
+            pass
+    if os.path.islink(out_path):
+        raise UserError(f"{clip(out_path)}: a symlink already exists there; refusing to write through it")
+
+
 def recon(a):
     m = load_map(a.map)
     oc, ic = map_get(m, a.map, "orders"), map_get(m, a.map, "invoices")
@@ -342,12 +392,13 @@ def recon(a):
         need(ih, ic[f], what, a.invoices)
     has_status = isinstance(oc.get("status"), str) and oc.get("status") in oh
 
-    by_order, bad = {}, []
+    by_order, bad, raws_o, raws_i = {}, [], {}, {}
     for o in orders:
         if not o[oc["id"]].strip():
             bad.append(("missing_reference", o, None, "order has no id, it cannot be matched"))
             continue
         k = key(o[oc["id"]])
+        raws_o.setdefault(k, set()).add(o[oc["id"]].strip())
         if k in by_order:
             bad.append(("duplicate_order_id", o, None, f"order id {clip(o[oc['id']])} also on row {by_order[k][ROW]}"))
         by_order[k] = o
@@ -356,7 +407,19 @@ def recon(a):
         if not i[ic["order_ref"]].strip():
             bad.append(("missing_reference", None, i, "invoice has no order reference, it cannot be matched"))
             continue
-        by_inv.setdefault(key(i[ic["order_ref"]]), []).append(i)
+        kk = key(i[ic["order_ref"]])
+        raws_i.setdefault(kk, set()).add(i[ic["order_ref"]].strip())
+        by_inv.setdefault(kk, []).append(i)
+    # One key from different spellings inside one file is a real ambiguity: maybe one document typed
+    # two ways, maybe two different ones. Flag it; cross-file spelling differences are normal.
+    for k, rs in raws_o.items():
+        if len(rs) > 1:
+            bad.append(("ambiguous_ref", by_order.get(k), None,
+                        "different order ids land on one key: " + ", ".join(sorted(rs)[:4])))
+    for k, rs in raws_i.items():
+        if len(rs) > 1:
+            bad.append(("ambiguous_ref", None, (by_inv.get(k) or [None])[0],
+                        "different invoice references land on one key: " + ", ".join(sorted(rs)[:4])))
 
     F = []  # findings
 
@@ -402,6 +465,8 @@ def recon(a):
                 add("orphan_invoice", None, g, f'invoice refers to order "{clip(g[ic["order_ref"]])}" which is not in the orders file')
 
     os.makedirs(a.out, exist_ok=True)
+    for name in ("findings.csv", "summary.md"):
+        refuse_overwrite(os.path.join(a.out, name), [a.orders, a.invoices])
     H = ["finding", "order_id", "order_row", "order_total", "order_status", "invoice_number", "invoice_row", "invoice_total", "detail"]
     write_csv(os.path.join(a.out, "findings.csv"), H, F)
     counts = {}
@@ -415,7 +480,7 @@ def recon(a):
         lines.append(f"- {k}: {counts[k]}")
     lines += ["", "Row numbers count rows that have data (header is row 1); empty rows are skipped, so a number can be lower than the Excel row. This lists differences only.",
               "It does not say which side is right. Check each row in the store and the books.", ""]
-    with open(os.path.join(a.out, "summary.md"), "w", encoding="utf-8") as f:
+    with _open_out(os.path.join(a.out, "summary.md"), encoding="utf-8") as f:
         f.write("\n".join(lines))
     print("\n".join(lines))
     return F
@@ -480,16 +545,18 @@ def catalog(a):
         if issues:
             review[-1]["\x00issues"] = "; ".join(issues)  # internal key: a template column may be named "issues"
     os.makedirs(a.out, exist_ok=True)
+    for name in ("import_ready.csv", "needs_review.csv", "summary.md"):
+        refuse_overwrite(os.path.join(a.out, name), [a.supplier, a.template])
     write_csv(os.path.join(a.out, "import_ready.csv"), th, out)
     # positional, so a template column can never collide with the row-number or issues columns
-    with open(os.path.join(a.out, "needs_review.csv"), "w", newline="", encoding="utf-8-sig") as f:
+    with _open_out(os.path.join(a.out, "needs_review.csv")) as f:
         w = csv.writer(f)
-        w.writerow(["_row"] + th + ["issues"])
+        w.writerow([safe_cell(v) if SAFE_CELLS else v for v in ["_row"] + th + ["issues"]])
         for o in review:
             w.writerow([safe_cell(v) if SAFE_CELLS else v for v in [o[ROW]] + [o.get(c, "") for c in th] + [o.get("\x00issues", "")]])
     msg = (f"Supplier rows: {len(rows)}. Ready: {len(out)}. Need your decision: {len(review)}.\n"
            "Check import_ready.csv against the template you downloaded from the store before uploading. Nothing was uploaded.")
-    with open(os.path.join(a.out, "summary.md"), "w", encoding="utf-8") as f:
+    with _open_out(os.path.join(a.out, "summary.md"), encoding="utf-8") as f:
         f.write("# Catalog check\n\n" + msg + "\n")
     print(msg)
     return out, review
