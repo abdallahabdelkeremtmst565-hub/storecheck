@@ -1,0 +1,5 @@
+﻿_row,نوع الصنف,اسم المنتج,تصنيف المنتج,صورة المنتج,نوع المنتج,سعر المنتج,الوصف,هل يتطلب شحن,رمز المنتج,سعر التكلفة,issues
+4,منتج,Air fryer 5L,المطبخ,https://example.com/img/af5.jpg,منتج جاهز,,Digital,نعم,AF-5,300.00,"سعر المنتج: ""ask"" is not a number; سعر المنتج: missing"
+5,منتج,Iron steam,الغسيل,photo-iron.jpg,منتج جاهز,189.00,Ceramic,نعم,IR-1,110.00,"صورة المنتج: ""photo-iron.jpg"" is not a web link"
+6,منتج,Blender 600W,المطبخ,https://example.com/img/bl600.jpg,منتج جاهز,1299.00,dup,نعم,BL-600,800.00,رمز المنتج: BL-600 already on row 2
+7,منتج,,الغسيل,https://example.com/img/ws2.jpg,منتج جاهز,99.00,no name,نعم,WS-2,50.00,اسم المنتج: missing
