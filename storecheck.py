@@ -7,11 +7,11 @@
 It lists rows to look at. It does not decide what is right and it changes nothing
 in any store or accounting system. Inputs: .csv or .xlsx (first sheet).
 """
-import argparse, contextlib, csv, io, json, os, re, sys, zipfile
+import argparse, contextlib, csv, io, json, os, re, sys, zipfile, zlib
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 
-__version__ = "0.1.9"
+__version__ = "0.1.10"
 ROW = "\x00row"  # row-number key: a header cannot contain NUL, so no user column can collide
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
@@ -83,6 +83,31 @@ def _xml_stream(z, name, path):
     return _Capped(z.open(name), _limit(MAX_PART_MB), f"{path}:{name}")
 
 
+META_MAX_MB = 2  # workbook.xml and its relationships are tiny; anything bigger is refused, never read
+
+
+def _read_meta(z, name, path):
+    """Read a small workbook metadata part with the same protections as the data parts:
+    declared size and real bytes are capped, DOCTYPE/entity declarations refused."""
+    cap = _limit(META_MAX_MB)
+    if z.getinfo(name).file_size > cap:
+        raise UserError(f"{clip(path)}: part {name} is larger than {META_MAX_MB} MB after unzipping, refusing to read it")
+    buf, total = [], 0
+    with z.open(name) as f:
+        while True:
+            c = f.read(65536)
+            if not c:
+                break
+            total += len(c)
+            if total > cap:
+                raise UserError(f"{clip(path)}: part {name} is larger than {META_MAX_MB} MB after unzipping, refusing to read it")
+            buf.append(c)
+    data = b"".join(buf)
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        raise UserError(f"{clip(path)}: part {name} contains a DOCTYPE/entity declaration, refusing to read it")
+    return data
+
+
 def _first_sheet(z, names, path):
     """The workbook's first tab (workbook.xml order via its relationships), not the first filename.
     Falls back to filename order only when the workbook metadata is unreadable."""
@@ -90,11 +115,11 @@ def _first_sheet(z, names, path):
     if not sheets:
         raise UserError(f"{path}: no worksheet found")
     try:
-        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        wb = ET.fromstring(_read_meta(z, "xl/workbook.xml", path))
         first = wb.find("m:sheets/m:sheet", NS)
         rid = first.get("{%s}id" % NS["r"]) if first is not None else None
         if rid:
-            rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            rels = ET.fromstring(_read_meta(z, "xl/_rels/workbook.xml.rels", path))
             for rel in rels:
                 if rel.get("Id") == rid:
                     t = (rel.get("Target") or "").lstrip("/")
@@ -102,7 +127,7 @@ def _first_sheet(z, names, path):
                         t = "xl/" + t
                     if t in names:
                         return t
-    except (ET.ParseError, OSError, KeyError):
+    except (ET.ParseError, OSError, KeyError, zipfile.BadZipFile, zlib.error, AttributeError):
         pass
     return sorted(sheets)[0]
 
