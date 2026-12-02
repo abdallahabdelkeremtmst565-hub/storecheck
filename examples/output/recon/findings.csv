@@ -1,0 +1,6 @@
+﻿finding,order_id,order_row,order_total,order_status,invoice_number,invoice_row,invoice_total,detail
+cancelled_but_invoiced,100002,3,1795.26,ملغي,INV-9003,54,120.00,"order status ""ملغي"" but an invoice exists"
+duplicate_invoice,100003,4,1609.43,مكتمل,INV-1003,3,1609.43,"2 invoices for one order: INV-1003, INV-9001"
+amount_mismatch,100007,8,822.83,مكتمل,INV-1007,7,847.83,"order 822.83 vs invoice 847.83, difference 25.00"
+missing_invoice,100061,62,450.00,مكتمل,,,,no invoice refers to this order
+orphan_invoice,,,,,INV-9002,53,300.00,"invoice refers to order ""#199999"" which is not in the orders file"
