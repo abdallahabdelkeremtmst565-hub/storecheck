@@ -571,10 +571,52 @@ class MetaBomb(unittest.TestCase):
         with self.assertRaises(sc.UserError):
             sc.read_table(p)
 
-    def test_normal_workbook_still_reads(self):
-        p = self._xlsx("<workbook/>")
-        h, rows = sc.read_table(p)
-        self.assertEqual(h, ["a"])
+    def test_unresolved_first_tab_is_an_error_not_a_guess(self):
+        p = self._xlsx("<workbook/>")  # a workbook.xml with no tab list: refuse, do not guess
+        with self.assertRaises(sc.UserError):
+            sc.read_table(p)
+        # several sheets and no usable tab list: refuse
+        d = tempfile.mkdtemp()
+        q = d + "/two.xlsx"
+        sh = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>%s</t></is></c></row></sheetData></worksheet>"
+        with zipfile.ZipFile(q, "w") as z:
+            z.writestr("xl/workbook.xml", "<workbook/>")
+            z.writestr("xl/worksheets/sheet1.xml", sh % "one")
+            z.writestr("xl/worksheets/sheet2.xml", sh % "two")
+        with self.assertRaises(sc.UserError) as cm:
+            sc.read_table(q)
+        self.assertIn("first tab", str(cm.exception))
+
+    def test_first_tab_follows_workbook_order_and_dangling_rel_errors(self):
+        d = tempfile.mkdtemp()
+        ns = "xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'"
+        sh = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>%s</t></is></c></row></sheetData></worksheet>"
+        def build(path, target):
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("xl/workbook.xml", f"<workbook {ns}><sheets><sheet name='First' sheetId='1' r:id='rId9'/></sheets></workbook>")
+                z.writestr("xl/_rels/workbook.xml.rels", "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId9' Target='%s'/></Relationships>" % target)
+                z.writestr("xl/worksheets/sheet1.xml", sh % "wrong")
+                z.writestr("xl/worksheets/sheet2.xml", sh % "right")
+        ok = d + "/ok.xlsx"; build(ok, "worksheets/sheet2.xml")
+        h, _ = sc.read_table(ok)
+        self.assertEqual(h, ["right"])
+        bad = d + "/bad.xlsx"; build(bad, "worksheets/sheet9.xml")
+        with self.assertRaises(sc.UserError):
+            sc.read_table(bad)
+
+
+class TextBudget(unittest.TestCase):
+    def test_text_budget_refuses_huge_file(self):
+        d = tempfile.mkdtemp(); p = d + "/w.csv"
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("name\n" + "ابجد هوز\n" * 1000)
+        keep = sc.MAX_DATA_MB
+        sc.MAX_DATA_MB = 0.001
+        try:
+            with self.assertRaises(sc.UserError):
+                sc.read_table(p)
+        finally:
+            sc.MAX_DATA_MB = keep
 
 
 if __name__ == "__main__":
