@@ -2,12 +2,9 @@ name: tests
 on:
   push:
   pull_request:
-permissions:
-  contents: read
-
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
@@ -21,5 +18,5 @@ jobs:
         run: |
           python storecheck.py recon --orders sample/orders.csv --invoices sample/invoices.csv --map examples/recon_map.json --out /tmp/r
           python storecheck.py catalog --supplier sample/supplier.csv --template sample/salla_template_example.csv --map examples/catalog_map.json --out /tmp/c
-          diff -r --strip-trailing-cr /tmp/r examples/output/recon
-          diff -r --strip-trailing-cr /tmp/c examples/output/catalog
+          diff -r /tmp/r examples/output/recon
+          diff -r /tmp/c examples/output/catalog

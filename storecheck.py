@@ -11,7 +11,7 @@ import argparse, contextlib, csv, io, json, os, re, sys, zipfile, posixpath, zli
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 
-__version__ = "0.1.12"
+__version__ = "0.1.18"
 ROW = "\x00row"  # row-number key: a header cannot contain NUL, so no user column can collide
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
@@ -34,6 +34,7 @@ MAX_FILE_MB = 50        # size of the file on disk
 MAX_PART_MB = 100       # decompressed size of any one part inside an .xlsx
 MAX_ROWS = 200000       # data rows per file
 MAX_CELLS = 3000000     # rows x columns
+WARNINGS = []           # notes about the files just read (shown on screen and in summary.md)
 MAX_DATA_MB = 200       # total text in all cells of one file (memory budget)
 MAX_COLS = 1000
 MAX_SHARED_STRINGS = 1000000
@@ -141,6 +142,7 @@ def _first_sheet(z, names, path):
 
 def iter_xlsx(path):
     """Yield rows (lists of str) from the first sheet, with size caps and clean errors."""
+    nof = 0
     try:
         z = zipfile.ZipFile(path)
     except (zipfile.BadZipFile, OSError):
@@ -178,6 +180,8 @@ def iter_xlsx(path):
                             val = "".join(x.text or "" for x in c.iter("{%s}t" % NS["m"]))
                         elif v is None:
                             val = ""
+                            if c.find("m:f", NS) is not None:
+                                nof += 1   # a formula the file never calculated: its value is unknown, not empty
                         elif t == "s":
                             idx = int(v.text)
                             if idx < 0 or idx >= len(ss):
@@ -192,6 +196,8 @@ def iter_xlsx(path):
                         pos = i + 1
                     r.clear()
                     yield row
+            if nof and (msg := f"{clip(path, 80)}: {nof} formula cell(s) have no saved result (the file was never calculated in Excel), so they are blank here and their value is unknown. Open the file in Excel, save it, and run again.") not in WARNINGS:
+                WARNINGS.append(msg)
     except UserError:
         raise
     except (ET.ParseError, ValueError, KeyError, IndexError, TypeError, AttributeError,
@@ -322,15 +328,53 @@ def need(header, name, what, path):
 
 
 # ---------- value helpers ----------
+_CUR = {"egp", "le", "l.e", "l.e.", "sar", "sr", "usd", "aed", "eur", "gbp", "kwd", "qar", "bhd", "omr", "jod",
+        "\u062c\u0646\u064a\u0647", "\u062c.\u0645", "\u062c.\u0645.", "\u0631.\u0633", "\u0631.\u0633.", "\u0631\u064a\u0627\u0644",
+        "\u062f\u0631\u0647\u0645", "\u062f.\u0625"}
+_LAB = r"[^\W\d_]+(?:\.[^\W\d_]+)*\.?"
+_SP = "[ \u202f\u2009\u00a0]"
+_WHOLE = re.compile(r"^(?:(?P<pre>" + _LAB + r")\s*)?(?P<open>[-(]?)\s*(?P<num>\d{1,3}(?:" + _SP + r"\d{3})+(?P<dec>[.,]\d{1,2})?)\s*\)?(?:\s*(?P<post>" + _LAB + r"))?$")
+
+
+def _join_groups(s):
+    """Join space-grouped thousands ("1 234,50", "EGP 1 234") only when the whole cell is that one number plus
+    at most one known currency label. Anything else ("#12 150", "12 100 pcs", "Qty 2 100") stays as separate
+    numbers and is unreadable. A bare group with no label and no decimals whose first group has 2-3 digits
+    ("100 200", "10 100") is ambiguous with two numbers, so it is also left unreadable."""
+    m = _WHOLE.match(s.strip())
+    if not m:
+        return s
+    labs = [x for x in (m.group("pre"), m.group("post")) if x]
+    if len(labs) > 1 or any(x.lower() not in _CUR for x in labs):
+        return s
+    first = re.match(r"\d+", m.group("num")).group(0)
+    if not labs and not m.group("dec") and len(first) > 1:
+        return s
+    return m.group(0).replace(m.group("num"), re.sub(_SP, "", m.group("num")))
+
+
 def num(s):
     """Parse a money-like string. Returns Decimal or None.
-    "(500)" is negative; the Unicode minus (U+2212) and dashes are read as "-"."""
+    "(500)" is negative; the Unicode minus (U+2212) and dashes are read as "-".
+    One currency label is ignored ("EGP 100", "100 \u062c.\u0645", "EGP.1000"); a cell holding two
+    separate numbers ("Qty 2 Total 100", "1 \u062c.\u0645 000") is unreadable and returns None, never a guess."""
     if s is None:
         return None
     s = str(s).translate(AR).strip()
+    if re.search(r"\d\s*[^\d\s.,()+-]\s*[+-]?\s*\d|0[xX]|_", s):
+        return None   # any letter or symbol between digits ("1e3", fullwidth "1ｅ3", Cyrillic "1е3", "2\u00d7 3", "0x10") or "_" ("1_000") is not a money amount
     s = s.replace("\u2212", "-").replace("\u2012", "-").replace("\u2013", "-").replace("\u2014", "-")
     neg = bool(re.match(r"^[^\d()]*\(.*\)[^\d()]*$", s))
-    s = re.sub(r"[^\d.,\-]", "", s)
+    if re.search(r"(?<![^\W\d_])(?:CR|DR)(?![^\W\d_])", s, re.I):
+        return None   # any credit/debit marker ("50 CR", "CR 50") changes the sign: unreadable, not guessed
+    s = _join_groups(s)
+    s = re.sub(r"[^\W\d_]+(?:\.[^\W\d_]+)*\.?", " ", s)  # label runs: letters with attached . or , ("EGP.", "\u0631.\u0633")
+    s = re.sub(r"[^\d\s.,()+-]", " ", s)            # any other stray symbol
+    neg = neg or "-" in s
+    toks = [t for t in s.split() if re.search(r"\d", t)]
+    if len(toks) != 1:
+        return None   # zero or two-plus separate numbers: unreadable
+    s = toks[0].replace("(", "").replace(")", "").lstrip("+")
     if not s or s in "-.,":
         return None
     if "," in s and "." in s:
@@ -406,6 +450,11 @@ def refuse_overwrite(out_path, input_paths):
         raise UserError(f"{clip(out_path)}: a symlink already exists there; refusing to write through it")
 
 
+def _bad(raw):
+    """Why an amount cell could not be used: a blank is unknown, never treated as 0."""
+    return "is blank, so its value is unknown (not treated as 0)" if not str(raw).strip() else "is not a number"
+
+
 def recon(a):
     m = load_map(a.map)
     oc, ic = map_get(m, a.map, "orders"), map_get(m, a.map, "invoices")
@@ -420,6 +469,7 @@ def recon(a):
     except InvalidOperation:
         raise UserError(f'map file {a.map}: "tolerance" must be a number like 0.01')
     cancelled = {str(x).strip().lower() for x in map_get(m, a.map, "cancelled_statuses", kind=list)} if "cancelled_statuses" in m else set()
+    del WARNINGS[:]
     oh, orders = read_table(a.orders)
     ih, invs = read_table(a.invoices)
     for f, what in (("id", "order id"), ("total", "order total")):
@@ -428,6 +478,7 @@ def recon(a):
         need(ih, ic[f], what, a.invoices)
     has_status = isinstance(oc.get("status"), str) and oc.get("status") in oh
 
+    unsure = set()   # keys whose rows cannot be told apart: reported, never calculated against a guess
     by_order, bad, raws_o, raws_i = {}, [], {}, {}
     for o in orders:
         if not o[oc["id"]].strip():
@@ -436,7 +487,8 @@ def recon(a):
         k = key(o[oc["id"]])
         raws_o.setdefault(k, set()).add(o[oc["id"]].strip())
         if k in by_order:
-            bad.append(("duplicate_order_id", o, None, f"order id {clip(o[oc['id']])} also on row {by_order[k][ROW]}"))
+            bad.append(("duplicate_order_id", o, None, f"order id {clip(o[oc['id']])} also on row {by_order[k][ROW]}; amounts for this id were not checked"))
+            unsure.add(k)
         by_order[k] = o
     by_inv = {}
     for i in invs:
@@ -450,10 +502,12 @@ def recon(a):
     # two ways, maybe two different ones. Flag it; cross-file spelling differences are normal.
     for k, rs in raws_o.items():
         if len(rs) > 1:
+            unsure.add(k)
             bad.append(("ambiguous_ref", by_order.get(k), None,
                         "different order ids land on one key: " + ", ".join(sorted(rs)[:4])))
     for k, rs in raws_i.items():
         if len(rs) > 1:
+            unsure.add(k)
             bad.append(("ambiguous_ref", None, (by_inv.get(k) or [None])[0],
                         "different invoice references land on one key: " + ", ".join(sorted(rs)[:4])))
 
@@ -480,7 +534,7 @@ def recon(a):
         got = by_inv.get(k, [])
         ot = num(o[oc["total"]])
         if ot is None:
-            add("unreadable_total", o, None, f'order total "{clip(o[oc["total"]])}" is not a number')
+            add("unreadable_total", o, None, f'order total "{clip(o[oc["total"]])}" {_bad(o[oc["total"]])}')
         if not got:
             if not is_cancel:
                 add("missing_invoice", o, None, "no invoice refers to this order")
@@ -488,11 +542,15 @@ def recon(a):
         if is_cancel:
             add("cancelled_but_invoiced", o, got[0], f'order status "{clip(o[oc["status"]])}" but an invoice exists')
         if len(got) > 1:
-            add("duplicate_invoice", o, got[0], f"{len(got)} invoices for one order: " + clip(", ".join(g[ic["number"]] for g in got), 300))
+            add("duplicate_invoice", o, got[0], f"{len(got)} invoices for one order: " + clip(", ".join(g[ic["number"]] for g in got), 300)
+                + "; amounts were not checked, decide which invoice is right first")
+            unsure.add(k)
+        if k in unsure:
+            continue   # several candidates: do not calculate against any one of them
         for g in got:
             it = num(g[ic["total"]])
             if it is None:
-                add("unreadable_total", o, g, f'invoice total "{clip(g[ic["total"]])}" is not a number')
+                add("unreadable_total", o, g, f'invoice total "{clip(g[ic["total"]])}" {_bad(g[ic["total"]])}')
             elif ot is not None and abs(it - ot) > tol and not is_cancel:
                 add("amount_mismatch", o, g, f"order {ot} vs invoice {it}, difference {it - ot}")
     for k, lst in by_inv.items():
@@ -512,12 +570,16 @@ def recon(a):
              f"Orders read: {len(orders)}. Invoices read: {len(invs)}. Findings: {len(F)}.", ""]
     if not has_status:
         lines += ["Note: no order status column mapped, so cancelled orders were not told apart.", ""]
+    for w in WARNINGS:
+        lines += ["Warning: " + w, ""]
     for k in sorted(counts):
         lines.append(f"- {k}: {counts[k]}")
     lines += ["", "Row numbers count rows that have data (header is row 1); empty rows are skipped, so a number can be lower than the Excel row. This lists differences only.",
               "It does not say which side is right. Check each row in the store and the books.", ""]
     with _open_out(os.path.join(a.out, "summary.md"), encoding="utf-8") as f:
         f.write("\n".join(lines))
+    for w in WARNINGS:
+        print("warning:", w, file=sys.stderr)
     print("\n".join(lines))
     return F
 

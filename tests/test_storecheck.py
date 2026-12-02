@@ -506,12 +506,94 @@ class WorkedExample(unittest.TestCase):
                  "--map", S("examples/catalog_map.json"), "--out", d + "/c"])
         for sub, name in (("r", "recon"), ("c", "catalog")):
             for f in os.listdir(d + "/" + sub):
-                self.assertEqual(Path(d, sub, f).read_bytes().replace(b"\r\n", b"\n"), Path(S("examples/output"), name, f).read_bytes().replace(b"\r\n", b"\n"), f)  # CRLF-normalized: the GitHub web editor stores LF
+                self.assertEqual(Path(d, sub, f).read_bytes(), Path(S("examples/output"), name, f).read_bytes(), f)
 
     def test_readme_numbers(self):
         txt = Path(S("README.md")).read_text(encoding="utf-8")
         for needle in ("62 orders and 54 invoices", "2 ready for import, 4 need a decision"):
             self.assertIn(needle, txt)
+
+
+class Round4(unittest.TestCase):
+    MAP = {"orders": {"id": "id", "total": "total", "status": "st"}, "invoices": {"order_ref": "ref", "number": "number", "total": "total"}}
+
+    def _go(self, orders, invs):
+        d = tempfile.mkdtemp()
+        o, i, m, out = d + "/o.csv", d + "/i.csv", d + "/m.json", d + "/out"
+        for pth, txt in ((o, orders), (i, invs)):
+            with open(pth, "w", encoding="utf-8") as f:
+                f.write(txt)
+        with open(m, "w") as f:
+            json.dump(self.MAP, f)
+        sc.main(["recon", "--orders", o, "--invoices", i, "--map", m, "--out", out])
+        with open(out + "/findings.csv", encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        with open(out + "/summary.md", encoding="utf-8") as f:
+            return rows, f.read()
+
+    def test_same_key_two_spellings_in_one_file_flagged_not_compared(self):
+        rows, _ = self._go("id,total,st\nINV-001-002,100,paid\n", "ref,number,total\nINV-1-2,A,90\nINV-001-002,B,100\n")
+        kinds = {r["finding"] for r in rows}
+        self.assertIn("ambiguous_ref", kinds)
+        self.assertNotIn("amount_mismatch", kinds)
+
+    def test_cross_file_spelling_difference_still_compared(self):
+        rows, _ = self._go("id,total,st\nINV-001-002,100,paid\n", "ref,number,total\nINV-1-2,A,90\n")
+        self.assertEqual([r["finding"] for r in rows], ["amount_mismatch"])
+        rows, _ = self._go("id,total,st\nINV-001-002,100,paid\n", "ref,number,total\nINV-1-2,A,100\n")
+        self.assertEqual(rows, [])
+
+    def test_two_invoices_one_order_no_amount_guess(self):
+        rows, _ = self._go("id,total,st\nA1,100,paid\n", "ref,number,total\nA1,X,40\nA1,Y,60\n")
+        self.assertEqual({r["finding"] for r in rows}, {"duplicate_invoice"})
+
+    def test_blank_total_is_unknown(self):
+        rows, _ = self._go("id,total,st\nA1,100,paid\n", "ref,number,total\nA1,X,\n")
+        self.assertIn("unknown", rows[0]["detail"])
+
+    def test_uncached_formula_warns_in_summary(self):
+        d = tempfile.mkdtemp(); p = d + "/o.xlsx"
+        ns = "xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'"
+        sheet = (f"<worksheet {ns}><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>id</t></is></c><c r='B1' t='inlineStr'><is><t>total</t></is></c><c r='C1' t='inlineStr'><is><t>st</t></is></c></row>"
+                 "<row r='2'><c r='A2' t='inlineStr'><is><t>A1</t></is></c><c r='B2'><f>50*2</f></c><c r='C2' t='inlineStr'><is><t>paid</t></is></c></row></sheetData></worksheet>")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("xl/worksheets/sheet1.xml", sheet)
+        i, m, out = d + "/i.csv", d + "/m.json", d + "/out"
+        with open(i, "w") as f:
+            f.write("ref,number,total\nA1,X,100\n")
+        with open(m, "w") as f:
+            json.dump(self.MAP, f)
+        sc.main(["recon", "--orders", p, "--invoices", i, "--map", m, "--out", out])
+        with open(out + "/summary.md", encoding="utf-8") as f:
+            self.assertIn("no saved result", f.read())
+
+
+class NumForms(unittest.TestCase):
+    _num = staticmethod(sc.num)
+    def test_exponent_hex_underscore_are_unreadable(self):
+        for bad in ("1e3", "1E+03", "1e-2", "0x10", "0X1F", "1_000", "5 e 3", "1\uff453", "1\u04353", "2\u00d7 3"):
+            self.assertIsNone(sc.num(bad), bad)
+
+    def test_label_strip_and_single_number(self):
+        from decimal import Decimal
+        # label punctuation and one label are fine
+        for good, want in (("EGP. 100", "100"), ("EGP.1000", "1000"), ("100 \u062c.\u0645", "100"),
+                           ("SAR 1,234.50", "1234.50"), ("1\u00a0234,50", "1234.50"), ("1.234,50", "1234.50"),
+                           ("Total: 100", "100"), ("\u22125", "-5")):
+            self.assertEqual(self._num(good), Decimal(want), good)
+        # two separate numbers are unreadable, never merged or guessed
+        for bad in ("Qty 2 Total 100", "1 \u062c.\u0645 000", "5 - 3", "1 23", "Qty 2 100", "12 3 4", "50 CR", "50 DR", "50 cr.", "CR 50", "(50 CR)", "#12 150", "100 200", "10 100", "12 100 pcs", "EGP 1 234 SAR"):
+            self.assertIsNone(self._num(bad), bad)
+        # space-grouped thousands read as one number
+        for good, want in (("1 000", "1000"), ("1 234,50", "1234.50"), ("12 345,67", "12345.67"), ("1 234 567,89", "1234567.89"),
+                           ("EGP 1 234", "1234"), ("1\u202f234", "1234"), ("1\u2009234", "1234"), ("1 234,50 \u0631.\u0633", "1234.50"),
+                           ("\u0661 \u0662\u0663\u0664", "1234")):
+            self.assertEqual(self._num(good), Decimal(want), good)
+
+    def test_currency_labels_and_normal_amounts_still_read(self):
+        from decimal import Decimal
+        for good, want in (("EGP 100", "100"), ("100 EGP", "100"), ("1,234.50", "1234.50"), ("LE 75.5", "75.5"), ("(500)", "-500"), ("٣٥٠", "350")):
+            self.assertEqual(sc.num(good), Decimal(want), good)
 
 
 class CiPinned(unittest.TestCase):

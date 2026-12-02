@@ -47,6 +47,7 @@ Nothing is uploaded or changed by the tool. Output files open safely in Excel (c
 
 ## Be careful with
 
+- When a reference lands on one key from different spellings (for example INV-001-002 and INV-1-2 in the same file), or an order has several invoices, the row is flagged and its amounts are NOT compared against a guessed invoice. A blank total is unknown, never 0. A formula with no saved result (file never calculated in Excel) gives a warning in the summary.
 - The first sheet of an .xlsx is found through the workbook's own tab list. If that cannot be resolved the file is refused, never guessed.
 - It was built and tested on invented data only. Check the first real result by hand on a few rows.
 - It compares the two totals you point it at. It does not know about VAT, shipping, discounts or partial refunds.
