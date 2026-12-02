@@ -47,6 +47,7 @@ Nothing is uploaded or changed by the tool. Output files open safely in Excel (c
 
 ## Be careful with
 
+- The first sheet of an .xlsx is found through the workbook's own tab list. If that cannot be resolved the file is refused, never guessed.
 - It was built and tested on invented data only. Check the first real result by hand on a few rows.
 - It compares the two totals you point it at. It does not know about VAT, shipping, discounts or partial refunds.
 - Product options (size, colour) are not handled yet.
