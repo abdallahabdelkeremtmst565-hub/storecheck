@@ -1,0 +1,18 @@
+{
+  "_note": "Column names here are EXAMPLES. Real Salla/Daftra exports are built from templates the user picks, so set these to the headers in your own files.",
+  "orders": {
+    "id": "order_number",
+    "total": "total_amount",
+    "status": "status"
+  },
+  "invoices": {
+    "order_ref": "store_order_ref",
+    "number": "invoice_no",
+    "total": "grand_total"
+  },
+  "cancelled_statuses": [
+    "ملغي",
+    "cancelled"
+  ],
+  "tolerance": "0.01"
+}
