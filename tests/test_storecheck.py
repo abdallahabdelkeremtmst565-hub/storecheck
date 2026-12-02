@@ -548,5 +548,34 @@ class ReaderEdges(unittest.TestCase):
         self.assertEqual(rows[0]["\x00row"], 2)
 
 
+class MetaBomb(unittest.TestCase):
+    def _xlsx(self, workbook_xml):
+        d = tempfile.mkdtemp()
+        p = d + "/b.xlsx"
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        with zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("xl/workbook.xml", workbook_xml)
+            z.writestr("xl/worksheets/sheet1.xml", f"<worksheet {ns}><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>a</t></is></c></row></sheetData></worksheet>")
+        return p
+
+    def test_workbook_xml_bomb_refused_not_read(self):
+        # cyber: a tiny xlsx whose workbook.xml inflates to hundreds of MB used to be read whole
+        p = self._xlsx("<workbook>" + "<!-- -->" * 700000 + "</workbook>")
+        self.assertLess(os.path.getsize(p), 100000)
+        with self.assertRaises(sc.UserError) as cm:
+            sc.read_table(p)
+        self.assertIn("larger than", str(cm.exception))
+
+    def test_workbook_xml_doctype_refused(self):
+        p = self._xlsx('<!DOCTYPE x [<!ENTITY a "b">]><workbook/>')
+        with self.assertRaises(sc.UserError):
+            sc.read_table(p)
+
+    def test_normal_workbook_still_reads(self):
+        p = self._xlsx("<workbook/>")
+        h, rows = sc.read_table(p)
+        self.assertEqual(h, ["a"])
+
+
 if __name__ == "__main__":
     unittest.main()
