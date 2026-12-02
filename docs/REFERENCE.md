@@ -24,7 +24,7 @@ Writes `out/findings.csv` and `out/summary.md`. Findings:
 | missing_reference | an order with no id, or an invoice with no order reference (cannot be matched) |
 | unreadable_total | a total that is not a number |
 
-Order references are matched on their digits, so `#100002`, `100002` and Arabic digits match. Totals accept `1,299.00`, `1.299,50`, Arabic digits and currency text.
+Order references keep their letters: `#100002` matches `100002` and Arabic digits are normalised, but `INV-1001-2002` never matches `2002`, and `AB12` never matches `ZX12`. Different spellings of one key inside one file are flagged `ambiguous_ref`. Totals accept `1,299.00`, `1.299,50`, Arabic digits and currency text.
 
 ## 2. `catalog`: supplier sheet to a store import file
 
@@ -50,11 +50,11 @@ Any text cell in the output files that starts with `=`, `+`, `-` or `@` (or a ta
 
 ## Size limits
 
-Files are refused with a plain message above: 50 MB on disk, 100 MB after unzipping any part of an .xlsx, 200,000 data rows, 5,000,000 cells, 1,000 columns. A zipped file that expands far more than it should (a "zip bomb") is stopped by counting the real bytes read, and files with an XML DOCTYPE/entity declaration are refused. Files are read as a stream, not loaded whole. Amounts in brackets such as `(500)` and a Unicode minus are read as negative. References such as `1001.0` match `1001`. A negative product price goes to `needs_review.csv`. Untrusted values (cell text, column names, file names) are cut to 200 characters in error messages and finding details. The limits are constants at the top of the reading section in `storecheck.py`.
+Files are refused with a plain message above: 50 MB on disk, 100 MB after unzipping any part of an .xlsx, 200,000 data rows, 5,000,000 cells, 1,000 columns. A zipped file that expands far more than it should (a "zip bomb") is stopped by counting the real bytes read, and files with an XML DOCTYPE/entity declaration are refused. Files are read as a stream, not loaded whole. Amounts in brackets such as `(500)` and a Unicode minus are read as negative. References such as `1001.0` match `1001`; lettered references match only the same letters (`INV1001.0` matches `inv1001`). A negative product price goes to `needs_review.csv`. Untrusted values (cell text, column names, file names) are cut to 200 characters in error messages and finding details. The limits are constants at the top of the reading section in `storecheck.py`.
 
 ## Inputs
 
-`.csv` (UTF-8, UTF-16 with a BOM, or Windows-1256 Arabic; comma, semicolon or tab; the store template header is read the same way) and `.xlsx` (first sheet).
+`.csv` (UTF-8, UTF-16 with a BOM, or Windows-1256 Arabic; comma, semicolon or tab; the store template header is read the same way) and `.xlsx` (first tab in workbook order). Output paths that are an input file, a hard link to one, or any symlink are refused.
 
 ## Tests
 
