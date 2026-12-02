@@ -1,0 +1,22 @@
+name: tests
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -W error -m unittest discover -s tests
+      - name: worked example still matches
+        run: |
+          python storecheck.py recon --orders sample/orders.csv --invoices sample/invoices.csv --map examples/recon_map.json --out /tmp/r
+          python storecheck.py catalog --supplier sample/supplier.csv --template sample/salla_template_example.csv --map examples/catalog_map.json --out /tmp/c
+          diff -r --strip-trailing-cr /tmp/r examples/output/recon
+          diff -r --strip-trailing-cr /tmp/c examples/output/catalog
