@@ -1,0 +1,35 @@
+{
+  "_note": "Left side = column in YOUR store template. Right side = column in the supplier file. Use the template you download from the store, columns here are examples.",
+  "columns": {
+    "اسم المنتج": "Item",
+    "تصنيف المنتج": "Category",
+    "سعر المنتج": "Price (SAR)",
+    "سعر التكلفة": "Cost",
+    "رمز المنتج": "Code",
+    "صورة المنتج": "Photo",
+    "الوصف": "Details"
+  },
+  "price_columns": [
+    "سعر المنتج",
+    "سعر التكلفة"
+  ],
+  "sku_column": "رمز المنتج",
+  "category_column": "تصنيف المنتج",
+  "image_columns": [
+    "صورة المنتج"
+  ],
+  "categories": {
+    "kitchen": "المطبخ",
+    "laundry": "الغسيل"
+  },
+  "required": [
+    "اسم المنتج",
+    "سعر المنتج",
+    "رمز المنتج"
+  ],
+  "fixed": {
+    "نوع الصنف": "منتج",
+    "نوع المنتج": "منتج جاهز",
+    "هل يتطلب شحن": "نعم"
+  }
+}
