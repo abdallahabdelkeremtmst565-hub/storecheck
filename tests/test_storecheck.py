@@ -435,7 +435,7 @@ class WorkedExample(unittest.TestCase):
                  "--map", S("examples/catalog_map.json"), "--out", d + "/c"])
         for sub, name in (("r", "recon"), ("c", "catalog")):
             for f in os.listdir(d + "/" + sub):
-                self.assertEqual(Path(d, sub, f).read_bytes(), Path(S("examples/output"), name, f).read_bytes(), f)
+                self.assertEqual(Path(d, sub, f).read_bytes().replace(b"\r\n", b"\n"), Path(S("examples/output"), name, f).read_bytes().replace(b"\r\n", b"\n"), f)  # CRLF-normalized: the GitHub web editor stores LF
 
     def test_readme_numbers(self):
         txt = Path(S("README.md")).read_text(encoding="utf-8")
